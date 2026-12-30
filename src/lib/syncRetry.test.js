@@ -31,6 +31,14 @@ import { fullSync, signOut, getAccount } from "./sync.js";
 beforeEach(() => { vi.useFakeTimers(); sessionCalls = 0; fail = true; });
 afterEach(async () => { await signOut(); vi.useRealTimers(); });
 
+// Sync records which account owns the device before it runs, so it needs storage.
+const disk = new Map();
+globalThis.localStorage = {
+  getItem: k => disk.get(k) ?? null,
+  setItem: (k, v) => disk.set(k, String(v)),
+  removeItem: k => disk.delete(k),
+};
+
 describe("fullSync retry", () => {
   it("schedules a retry after a failure and says so", async () => {
     await fullSync();

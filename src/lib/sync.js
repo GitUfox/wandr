@@ -17,12 +17,16 @@
  *      A tombstone loses only to a remote copy saved AFTER the deletion
  *      (the trip was genuinely re-saved on another device).
  *
+ *   5. ONE ACCOUNT'S TRIPS NEVER REACH ANOTHER. fullSync claims the device for
+ *      the signed-in account first (deviceOwner.js) and stops if it cannot.
+ *
  * The pure merge core (mergeTrips/pickProfile) is exported for tests and does
  * no I/O; everything storage- and network-facing wraps it.
  */
 
 import { getSupabase, accountsConfigured } from "./supabaseClient.js";
 import { loadTripStore, saveTripStore, planKeyFor } from "./tripStore.js";
+import { claimDevice, releaseDevice, readOwner } from "./deviceOwner.js";
 
 const TOMBSTONE_KEY = "wandr_tombstones";
 const PROFILE_KEY   = "wandr_profile";
@@ -172,11 +176,13 @@ function emit(patch) {
 }
 
 let inited = false;
+let ownerAtLoad = null; // the account whose trips this page loaded on screen
 
 /** Idempotent. Cheap no-op when accounts aren't configured. */
 export async function initAccounts() {
   if (inited || !accountsConfigured()) return;
   inited = true;
+  ownerAtLoad = readOwner()?.id ?? null;
   const sb = await getSupabase();
   if (!sb) return;
   // An expired or already-used link lands here with the reason in the URL
@@ -190,8 +196,9 @@ export async function initAccounts() {
     writePending(null);
     emit({ email: data.session.user.email, pendingLink: false, pendingEmail: null, linkExpired: false });
     fullSync(); // adopt the account's library on load
-  } else if (state.email) {
-    emit({ email: null }); // the hint was stale — the session is gone
+  } else {
+    releaseDevice(); // no-op unless the session ended without a sign-out
+    if (state.email) emit({ email: null }); // the hint was stale — the session is gone
   }
   sb.auth.onAuthStateChange((event, session) => {
     if (event === "SIGNED_IN" && session?.user) {
@@ -199,7 +206,7 @@ export async function initAccounts() {
       emit({ email: session.user.email, pendingLink: false, pendingEmail: null, linkExpired: false, lastError: "" });
       fullSync();
     }
-    if (event === "SIGNED_OUT") emit({ email: null });
+    if (event === "SIGNED_OUT") { releaseDevice(); emit({ email: null }); }
   });
   // The status line tells an offline traveler their changes "will sync when
   // you're back". This listener is what keeps that promise.
@@ -277,6 +284,7 @@ export async function signOut() {
   clearTimeout(retryTimer);
   retries = 0;
   writePending(null);
+  releaseDevice();
   emit({ email: null, pendingLink: false, pendingEmail: null, linkExpired: false, lastSync: 0, lastError: "", retryPending: false });
 }
 
@@ -312,6 +320,18 @@ export async function fullSync() {
   const user = s?.session?.user;
   if (!sb || !user) return null;
 
+  const claim = claimDevice(user.id);
+  if (claim === "failed") {
+    emit({ lastError: "This device is out of storage, so your trips can't sync. Delete a trip and try again." });
+    return null;
+  }
+  // The page still shows the other account's trips, from this switch or from
+  // one in another tab. A reload is the only state with none of them in memory.
+  if (claim === "switched" || (ownerAtLoad && ownerAtLoad !== user.id)) {
+    window.location.reload();
+    return null;
+  }
+
   emit({ syncing: true, lastError: "", retryPending: false });
   try {
     const [{ data: remoteTrips, error: e1 }, { data: remoteProfile, error: e2 }] = await Promise.all([
@@ -319,6 +339,14 @@ export async function fullSync() {
       sb.from("profiles").select("data").eq("user_id", user.id).maybeSingle(),
     ]);
     if (e1 || e2) throw e1 || e2;
+    // The account can change during the request, here or in another tab. These
+    // rows then belong to an account that no longer owns the device.
+    const owner = readOwner();
+    if (owner?.id !== user.id || !owner.open) {
+      emit({ syncing: false });
+      if (owner && owner.id !== user.id) return fullSync(); // start again as the current account
+      return null;
+    }
 
     const store = loadTripStore();
     const { merged, pushIds, deleteRemote, clearTombs } =
