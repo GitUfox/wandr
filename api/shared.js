@@ -109,7 +109,7 @@ function createRedisLimiters() {
   const limiters = { ip: {}, global: {} };
   for (const kind of Object.keys(PER_IP_LIMITS)) {
     limiters.ip[kind]     = make(PER_IP_LIMITS[kind], `wandr:${kind}`);
-    limiters.global[kind] = make(GLOBAL_LIMITS[kind], `wandr:global:${kind}`);
+    limiters.global[kind] = make(GLOBAL_LIMITS[kind], `wandr:shared:${kind}`);
   }
   return limiters;
 }

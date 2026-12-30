@@ -60,6 +60,14 @@ describe("daily limits", () => {
   beforeEach(() => rateLimitStore.clear());
   const HOUR = 3600000;
 
+  // Vercel sets the production variables when it runs the tests, so these
+  // tests reached the live Redis on their first deploy. vite.config.js blanks every production variable for the tests.
+  it("runs with no production credentials", () => {
+    for (const k of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "ANTHROPIC_API_KEY", "GOOGLE_PLACES_API_KEY"]) {
+      expect(process.env[k] || "").toBe("");
+    }
+  });
+
   it("stops one address at its own limit, before the shared limit", async () => {
     for (let i = 0; i < 6; i++) expect(await checkLimits("203.0.113.1", "trips")).toBe(null);
     expect((await checkLimits("203.0.113.1", "trips")).scope).toBe("ip");

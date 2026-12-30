@@ -19,5 +19,16 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Vercel runs the tests with the production variables set. Without these
+    // blanks, a test can spend real API money or use up the live rate limits.
+    env: {
+      ANTHROPIC_API_KEY: "",
+      GOOGLE_PLACES_API_KEY: "",
+      UPSTASH_REDIS_REST_URL: "",
+      UPSTASH_REDIS_REST_TOKEN: "",
+      CRON_SECRET: "",
+      VITE_SUPABASE_URL: "",
+      VITE_SUPABASE_ANON_KEY: "",
+    },
   },
 });
