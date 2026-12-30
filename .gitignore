@@ -35,6 +35,7 @@ SESSION_HANDOFF.md
 
 # Phase planning — internal roadmap, intentionally local-only
 PHASE2_PLANNING.md
+CONTEXT.md
 
 # Quality harness output — real generated plans, regenerable
 .quality/

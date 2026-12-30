@@ -10,12 +10,10 @@ import { Ratelimit }  from "@upstash/ratelimit";
 
 const TARGET = "https://api.anthropic.com/v1/messages";
 
-// Only these models may be requested — prevents key abuse for arbitrary workloads.
-const ALLOWED_MODELS = new Set([
-  "claude-sonnet-4-6",
-  "claude-haiku-4-5-20251001",
-  "claude-opus-4-8",
-]);
+// Only the model the app calls (src/lib/api.js). A model the app does not use
+// is free capacity for a script that spoofs the Origin header. Add one here in
+// the same commit that starts to use it (shared.test.js checks the match).
+export const ALLOWED_MODELS = new Set(["claude-sonnet-4-6"]);
 
 // Hard cap on tokens regardless of what the client requests.
 const MAX_TOKENS_CAP = 16_000;

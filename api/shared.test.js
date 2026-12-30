@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { getClientIp, isAllowedOrigin } from "./shared.js";
+import { readFileSync } from "node:fs";
+import { getClientIp, isAllowedOrigin, ALLOWED_MODELS } from "./shared.js";
 
 // Minimal request stub — only the fields getClientIp reads.
 const req = (headers = {}, remoteAddress) => ({ headers, socket: { remoteAddress } });
@@ -44,5 +45,13 @@ describe("isAllowedOrigin", () => {
 
   it("rejects an arbitrary foreign origin", () => {
     expect(isAllowedOrigin("https://evil.example.com")).toBe(false);
+  });
+});
+
+describe("ALLOWED_MODELS", () => {
+  it("holds exactly the model the client calls", () => {
+    const client = readFileSync(new URL("../src/lib/api.js", import.meta.url), "utf8");
+    const model = client.match(/const MODEL\s*=\s*"([^"]+)"/)[1];
+    expect([...ALLOWED_MODELS]).toEqual([model]);
   });
 });

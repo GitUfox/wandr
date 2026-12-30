@@ -87,7 +87,7 @@ describe("accountInitial", () => {
     expect(accountInitial("ßeta@example.com")).toBe("S");
   });
   it("uppercases the first letter of the email", () => {
-    expect(accountInitial("badhemi90@gmail.com")).toBe("B");
+    expect(accountInitial("bea@example.com")).toBe("B");
   });
   it("skips leading punctuation", () => {
     expect(accountInitial(".kraig@example.com")).toBe("K");
