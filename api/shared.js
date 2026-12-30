@@ -56,6 +56,15 @@ const LIMIT_PLANS = 10;
 // (The structural backstop is the request cap set in Google Cloud Console —
 // app-layer limits alone must never be the only thing between us and a bill.)
 const LIMIT_PLACES = 20;
+
+// Limits for ALL visitors together, per 24 hours. The per-IP limits do not
+// stop a script that changes its IP address, and one shared Anthropic budget
+// sits behind every request. A traveler over the per-IP limit is rejected
+// first, so one address cannot use up the shared limit on its own.
+// Raise these when real traffic comes near them.
+export const GLOBAL_LIMITS = { trips: 20, plans: 30, places: 100 };
+const PER_IP_LIMITS = { trips: LIMIT_TRIPS, plans: LIMIT_PLANS, places: LIMIT_PLACES };
+
 export const WINDOW_MS = 24 * 60 * 60 * 1000;
 
 // Input-size ceiling (security sweep 2026-08-15). MAX_TOKENS_CAP bounds the
@@ -94,24 +103,15 @@ function createRedisLimiters() {
   if (!url || !token) return null;
 
   const redis = new Redis({ url, token });
+  const make = (limit, prefix) =>
+    new Ratelimit({ redis, limiter: Ratelimit.slidingWindow(limit, "24 h"), prefix });
 
-  return {
-    trips: new Ratelimit({
-      redis,
-      limiter: Ratelimit.slidingWindow(LIMIT_TRIPS, "24 h"),
-      prefix:  "wandr:trips",
-    }),
-    plans: new Ratelimit({
-      redis,
-      limiter: Ratelimit.slidingWindow(LIMIT_PLANS, "24 h"),
-      prefix:  "wandr:plans",
-    }),
-    places: new Ratelimit({
-      redis,
-      limiter: Ratelimit.slidingWindow(LIMIT_PLACES, "24 h"),
-      prefix:  "wandr:places",
-    }),
-  };
+  const limiters = { ip: {}, global: {} };
+  for (const kind of Object.keys(PER_IP_LIMITS)) {
+    limiters.ip[kind]     = make(PER_IP_LIMITS[kind], `wandr:${kind}`);
+    limiters.global[kind] = make(GLOBAL_LIMITS[kind], `wandr:global:${kind}`);
+  }
+  return limiters;
 }
 
 const redisLimiters = createRedisLimiters();
@@ -143,77 +143,74 @@ function humanTime(ms) {
   return `${m} minute${m !== 1 ? "s" : ""}`;
 }
 
-function checkRateLimitMemory(ip, isStream) {
+const GLOBAL_KEY = "*all*"; // not a valid IP, so it cannot collide with one
+
+/** Count one use of `kind` for `key`. Returns { success, reset }. */
+function takeFromMemory(key, kind, limit) {
   const now = Date.now();
-  let entry = rateLimitStore.get(ip);
+  let entry = rateLimitStore.get(key);
   if (!entry || now > entry.resetAt) {
-    entry = { trips: 0, plans: 0, resetAt: now + WINDOW_MS };
-    rateLimitStore.set(ip, entry);
+    entry = { resetAt: now + WINDOW_MS };
+    rateLimitStore.set(key, entry);
   }
-  if (isStream) {
-    if (entry.plans >= LIMIT_PLANS) {
-      return `You've reached today's plan limit. Check back in ${humanTime(entry.resetAt - now)}.`;
-    }
-    entry.plans++;
-  } else {
-    if (entry.trips >= LIMIT_TRIPS) {
-      return `You've reached today's trip limit. Check back in ${humanTime(entry.resetAt - now)}.`;
-    }
-    entry.trips++;
-  }
-  return null;
-}
-
-async function checkRateLimitRedis(ip, isStream) {
-  const limiter = isStream ? redisLimiters.plans : redisLimiters.trips;
-  const { success, reset } = await limiter.limit(ip);
-  if (!success) {
-    const type = isStream ? "plan" : "trip";
-    return `You've reached today's ${type} limit. Check back in ${humanTime(reset - Date.now())}.`;
-  }
-  return null;
-}
-
-// Returns an error string if the IP is over limit, null if the request is allowed.
-async function checkRateLimit(ip, isStream) {
-  if (redisLimiters) {
-    try {
-      return await checkRateLimitRedis(ip, isStream);
-    } catch (err) {
-      // Fail open — a Redis outage must never lock out all users.
-      console.error("[wandr proxy] Redis rate limit error, falling back to memory:", err.message);
-    }
-  }
-  return checkRateLimitMemory(ip, isStream);
+  const used = entry[kind] || 0;
+  if (used >= limit) return { success: false, reset: entry.resetAt };
+  entry[kind] = used + 1;
+  return { success: true, reset: entry.resetAt };
 }
 
 /**
- * Per-IP limit for venue-grounding lookups (api/places). Additive sibling of
- * checkRateLimit — the trips/plans paths are deliberately untouched. Returns
- * an error string when over limit, null when allowed. The client treats any
- * places error as "grounding unavailable" and builds the trip regardless, so
- * this message is a log line, not UX.
+ * Per-IP limit first, then the limit for all visitors.
+ * Returns null when allowed, or { scope: "ip" | "global", reset } when over.
+ * A Redis outage falls back to memory: it must never lock out all users.
  */
-export async function checkPlacesRateLimit(ip) {
+export async function checkLimits(ip, kind) {
+  const inOrder = async (takeIp, takeGlobal) => {
+    const own = await takeIp();
+    if (!own.success) return { scope: "ip", reset: own.reset };
+    const shared = await takeGlobal();
+    return shared.success ? null : { scope: "global", reset: shared.reset };
+  };
+
   if (redisLimiters) {
     try {
-      const { success } = await redisLimiters.places.limit(ip);
-      return success ? null : "Daily verification limit reached.";
+      return await inOrder(
+        () => redisLimiters.ip[kind].limit(ip),
+        () => redisLimiters.global[kind].limit("all"),
+      );
     } catch (err) {
-      console.error("[wandr places] Redis rate limit error, falling back to memory:", err.message);
+      console.error("[wandr proxy] Redis rate limit error, falling back to memory:", err.message);
     }
   }
-  const now = Date.now();
-  let entry = rateLimitStore.get(ip);
-  if (!entry || now > entry.resetAt) {
-    entry = { trips: 0, plans: 0, places: 0, resetAt: now + WINDOW_MS };
-    rateLimitStore.set(ip, entry);
-  }
-  // Entries created before this counter existed lack .places — tolerate them.
-  entry.places = entry.places || 0;
-  if (entry.places >= LIMIT_PLACES) return "Daily verification limit reached.";
-  entry.places++;
-  return null;
+  return inOrder(
+    () => takeFromMemory(ip, kind, PER_IP_LIMITS[kind]),
+    () => takeFromMemory(GLOBAL_KEY, kind, GLOBAL_LIMITS[kind]),
+  );
+}
+
+/** Plain words with a reset time. Exported for tests. */
+export function limitCopy({ scope, reset }, kind, now = Date.now()) {
+  const wait = humanTime(Math.max(0, reset - now));
+  return scope === "global"
+    ? `Tripin has reached its limit for today. Check back in ${wait}.`
+    : `You've reached today's ${kind === "plans" ? "plan" : "trip"} limit. Check back in ${wait}.`;
+}
+
+// Returns an error string if a limit is reached, null if the request is allowed.
+async function checkRateLimit(ip, isStream) {
+  const kind = isStream ? "plans" : "trips";
+  const over = await checkLimits(ip, kind);
+  return over ? limitCopy(over, kind) : null;
+}
+
+/**
+ * Limits for venue lookups (api/places). Returns an error string when over a
+ * limit, null when allowed. The client treats any places error as "grounding
+ * unavailable" and builds the trip regardless, so this message is a log line,
+ * not UX.
+ */
+export async function checkPlacesRateLimit(ip) {
+  return (await checkLimits(ip, "places")) ? "Daily verification limit reached." : null;
 }
 
 // ── Core proxy handler ────────────────────────────────────────────────────────

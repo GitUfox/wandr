@@ -1,6 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
-import { getClientIp, isAllowedOrigin, ALLOWED_MODELS } from "./shared.js";
+import { getClientIp, isAllowedOrigin, ALLOWED_MODELS, GLOBAL_LIMITS, checkLimits, limitCopy, rateLimitStore } from "./shared.js";
 
 // Minimal request stub — only the fields getClientIp reads.
 const req = (headers = {}, remoteAddress) => ({ headers, socket: { remoteAddress } });
@@ -53,5 +53,38 @@ describe("ALLOWED_MODELS", () => {
     const client = readFileSync(new URL("../src/lib/api.js", import.meta.url), "utf8");
     const model = client.match(/const MODEL\s*=\s*"([^"]+)"/)[1];
     expect([...ALLOWED_MODELS]).toEqual([model]);
+  });
+});
+
+describe("daily limits", () => {
+  beforeEach(() => rateLimitStore.clear());
+  const HOUR = 3600000;
+
+  it("stops one address at its own limit, before the shared limit", async () => {
+    for (let i = 0; i < 6; i++) expect(await checkLimits("203.0.113.1", "trips")).toBe(null);
+    expect((await checkLimits("203.0.113.1", "trips")).scope).toBe("ip");
+  });
+
+  it("a blocked address does not use up the shared limit", async () => {
+    for (let i = 0; i < 100; i++) await checkLimits("203.0.113.1", "trips");
+    expect(await checkLimits("203.0.113.2", "trips")).toBe(null);
+  });
+
+  it("stops a script that changes its address on each request", async () => {
+    for (const kind of Object.keys(GLOBAL_LIMITS)) {
+      for (let i = 0; i < GLOBAL_LIMITS[kind]; i++) {
+        expect(await checkLimits(`198.51.100.${i}`, kind)).toBe(null);
+      }
+      const over = await checkLimits("192.0.2.200", kind);
+      expect(over.scope).toBe("global");
+      expect(over.reset).toBeGreaterThan(Date.now());
+    }
+  });
+
+  it("says who is limited and when to come back, with no codes", () => {
+    expect(limitCopy({ scope: "global", reset: 5 * HOUR }, "trips", 0))
+      .toBe("Tripin has reached its limit for today. Check back in 5h.");
+    expect(limitCopy({ scope: "ip", reset: 30 * 60000 }, "plans", 0))
+      .toBe("You've reached today's plan limit. Check back in 30 minutes.");
   });
 });
