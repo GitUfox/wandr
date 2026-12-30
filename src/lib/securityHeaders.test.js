@@ -11,7 +11,7 @@ import { readFileSync, readdirSync } from "node:fs";
 const config = JSON.parse(readFileSync("vercel.json", "utf8"));
 const all = config.headers.find(h => h.source === "/(.*)").headers;
 const header = (key) => all.find(h => h.key === key)?.value;
-const policy = header("Content-Security-Policy") || header("Content-Security-Policy-Report-Only");
+const policy = header("Content-Security-Policy") || "";
 const directive = (name) => (policy.split("; ").find(d => d.startsWith(`${name} `)) || "").split(" ").slice(1);
 
 const sources = readdirSync("src", { recursive: true })
@@ -23,6 +23,11 @@ const sources = readdirSync("src", { recursive: true })
 const NAVIGATION_ONLY = new Set(["https://www.google.com"]);
 
 describe("security headers", () => {
+  it("enforces the content policy, not only reports it", () => {
+    expect(policy).not.toBe("");
+    expect(header("Content-Security-Policy-Report-Only")).toBeUndefined();
+  });
+
   it("blocks framing, type sniffing and full referrers", () => {
     expect(header("X-Frame-Options")).toBe("DENY");
     expect(header("X-Content-Type-Options")).toBe("nosniff");
